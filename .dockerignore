@@ -1,0 +1,14 @@
+.git
+.gitignore
+.env
+.env.example
+*.md
+docker-compose.yml
+k8s-manifests/
+vault-config/
+tests/
+scripts/
+.dockerignore
+**/__pycache__
+**/*.pyc
+**/.DS_Store

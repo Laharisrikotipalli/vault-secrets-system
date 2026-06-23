@@ -1,0 +1,7 @@
+{
+  "plugin_name": "postgresql-database-plugin",
+  "allowed_roles": "app-role",
+  "connection_url": "postgresql://{{username}}:{{password}}@postgres.default.svc.cluster.local:5432/appdb?sslmode=disable",
+  "username": "postgres_admin",
+  "password": "super_secret_admin_pass"
+}
