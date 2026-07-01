@@ -92,10 +92,6 @@ server:
     enabled: true
     type: ClusterIP
 
-  dataStorage:
-    enabled: true
-    size: 2Gi
-
 ui:
   enabled: true
   serviceType: ClusterIP
