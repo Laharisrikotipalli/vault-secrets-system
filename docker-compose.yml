@@ -54,11 +54,6 @@ services:
 
         tail -f /dev/null
     healthcheck:
-      # cluster-keys.json appears right after `vault operator init`, long
-      # before unseal, kubernetes auth, policies, and secrets engines are
-      # configured -- checking it let vault-setup-tests start against a
-      # half-configured Vault. setup.sh now writes setup-complete as its
-      # last line instead.
       test: ["CMD-SHELL", "test -f /shared/setup-complete"]
       interval: 15s
       timeout: 10s
