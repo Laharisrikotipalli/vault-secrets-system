@@ -14,15 +14,16 @@ services:
     command:
       - |
         set -e
-        apk add --no-cache bash curl jq postgresql-client docker-cli > /dev/null 2>&1
+        apk add --no-cache bash curl jq postgresql-client docker-cli tar > /dev/null 2>&1
 
         dl() {
           for i in 1 2 3 4 5; do
             curl --fail --location --retry 5 --retry-delay 3 --retry-all-errors \
-                 --continue-at - --http1.1 --connect-timeout 15 \
+                 --continue-at - --http1.1 --connect-timeout 30 \
                  -o "$$2" "$$1" && return 0
-            echo "download failed (attempt $$i): $$1"
-            rm -f "$$2"; sleep 5
+            echo "download retry $$i: $$1"
+            rm -f "$$2"
+            sleep 5
           done
           echo "FATAL: could not download $$1"; exit 1
         }
@@ -34,12 +35,15 @@ services:
         dl "https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64" /usr/local/bin/kind
         chmod +x /usr/local/bin/kind
 
-        dl "https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3" /tmp/get-helm-3
-        chmod +x /tmp/get-helm-3
-        bash /tmp/get-helm-3 > /dev/null 2>&1
+        HELM_VER="v3.14.4"
+        dl "https://get.helm.sh/helm-$$HELM_VER-linux-amd64.tar.gz" /tmp/helm.tar.gz
+        tar -xzf /tmp/helm.tar.gz -C /tmp
+        mv /tmp/linux-amd64/helm /usr/local/bin/helm
+        chmod +x /usr/local/bin/helm
+        rm -rf /tmp/helm.tar.gz /tmp/linux-amd64
 
-        find /workspace -name "*.sh" -exec sed -i 's/\r$//' {} \;
-        find /workspace -name "*.hcl" -exec sed -i 's/\r$//' {} \;
+        find /workspace -name "*.sh"   -exec sed -i 's/\r$//' {} \;
+        find /workspace -name "*.hcl"  -exec sed -i 's/\r$//' {} \;
         find /workspace -name "*.json" -exec sed -i 's/\r$//' {} \;
 
         mkdir -p /tests
@@ -50,10 +54,15 @@ services:
 
         tail -f /dev/null
     healthcheck:
-      test: ["CMD-SHELL", "test -f /shared/cluster-keys.json"]
+      # cluster-keys.json appears right after `vault operator init`, long
+      # before unseal, kubernetes auth, policies, and secrets engines are
+      # configured -- checking it let vault-setup-tests start against a
+      # half-configured Vault. setup.sh now writes setup-complete as its
+      # last line instead.
+      test: ["CMD-SHELL", "test -f /shared/setup-complete"]
       interval: 15s
       timeout: 10s
-      retries: 80
+      retries: 240
       start_period: 60s
 
   vault-setup-tests:
@@ -76,7 +85,7 @@ services:
         dl() {
           for i in 1 2 3 4 5; do
             curl --fail --location --retry 5 --retry-delay 3 --retry-all-errors \
-                 --continue-at - --http1.1 --connect-timeout 15 \
+                 --continue-at - --http1.1 --connect-timeout 30 \
                  -o "$$2" "$$1" && return 0
             rm -f "$$2"; sleep 5
           done
@@ -87,6 +96,7 @@ services:
         chmod +x /usr/local/bin/kubectl
         find /workspace/tests -name "*.sh" -exec sed -i 's/\r$//' {} \;
         export KUBECONFIG=/shared/kubeconfig
+        export CLUSTER_KEYS_FILE=/shared/cluster-keys.json
         tail -f /dev/null
 
 volumes:

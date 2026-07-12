@@ -4,13 +4,17 @@ set -euo pipefail
 NAMESPACE="vault"
 APP_NAMESPACE="default"
 CLUSTER_KEYS_FILE="/shared/cluster-keys.json"
-SETUP_COMPLETE_FILE="/shared/setup-complete"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 log() {
   echo "[setup] $1"
 }
+
+# Remove any stale completion marker from a previous run so the
+# healthcheck can't see a leftover file and let vault-setup-tests start
+# against a half-configured Vault.
+rm -f /shared/setup-complete
 
 wait_for_pod_ready() {
   local pod="$1"
@@ -27,10 +31,6 @@ wait_for_pod_ready() {
     waited=$((waited + 3))
   done
 }
-
-# Remove any stale completion marker from a previous run so the
-# vault-setup-tests healthcheck can't see a leftover file and start early.
-rm -f "$SETUP_COMPLETE_FILE"
 
 helm repo add hashicorp https://helm.releases.hashicorp.com >/dev/null 2>&1 || true
 helm repo update >/dev/null 2>&1
@@ -57,47 +57,12 @@ done
 wait_for_pod_ready vault-0 "$NAMESPACE" 300
 
 # ---------------------------------------------------------------
-# "Running" phase only means the container started -- it does NOT mean
-# the Vault server process inside has finished starting up and is
-# actually answering on 8200. There's no k8s "Ready" condition to lean
-# on either, since Vault's own readiness probe never passes until after
-# init+unseal. In a nested dind/kind setup under load, that gap between
-# "container started" and "Vault is actually answering requests" is
-# exactly where a bare `vault operator init` call races and dies with
-# "context deadline exceeded". So explicitly wait here until the API
-# responds at all (any well-formed status JSON, sealed or not) before
-# deciding whether init is needed.
-# ---------------------------------------------------------------
-log "Waiting for Vault API on vault-0 to start responding"
-api_waited=0
-api_timeout=180
-while true; do
-  kubectl exec -n "$NAMESPACE" vault-0 -- vault status -format=json >/tmp/vault_status_probe 2>/tmp/vault_status_probe.err
-  probe_exit=$?
-  # vault status exit codes: 0 = unsealed/active, 2 = sealed/standby (both
-  # mean the API is reachable and answering with valid JSON). Only other
-  # codes (1, or kubectl-level failures) mean it isn't actually up yet.
-  if [ "$probe_exit" -eq 0 ] || [ "$probe_exit" -eq 2 ]; then
-    break
-  fi
-  if [ "$api_waited" -ge "$api_timeout" ]; then
-    log "Vault API on vault-0 never responded after ${api_timeout}s. Diagnostics:"
-    cat /tmp/vault_status_probe.err || true
-    kubectl logs -n "$NAMESPACE" vault-0 --tail=50 || true
-    exit 1
-  fi
-  sleep 3
-  api_waited=$((api_waited + 3))
-done
-log "Vault API is responding"
-
-# ---------------------------------------------------------------
 # Check if vault-0 is actually initialized (not just key file exists)
 # The key file may be stale from a previous run with a different cluster.
 # Always trust the live Vault status over the cached file.
 # ---------------------------------------------------------------
-VAULT_INITIALIZED=$(jq -r 'if .initialized == null then "false" else (.initialized|tostring) end' \
-  /tmp/vault_status_probe 2>/dev/null || echo "false")
+VAULT_INITIALIZED=$(kubectl exec -n "$NAMESPACE" vault-0 -- vault status -format=json 2>/dev/null \
+  | jq -r '.initialized' 2>/dev/null || echo "false")
 
 if [ "$VAULT_INITIALIZED" = "true" ]; then
   log "Vault is already initialized (live check passed). Loading existing keys."
@@ -108,28 +73,10 @@ if [ "$VAULT_INITIALIZED" = "true" ]; then
 else
   log "Vault is NOT initialized. Running init now (deleting stale key file if present)."
   rm -f "$CLUSTER_KEYS_FILE"
-
-  # Retry init a few times: even with the API-reachability wait above,
-  # a "context deadline exceeded" can still happen transiently (raft
-  # bootstrap, disk I/O contention in nested dind). A single unguarded
-  # attempt turns any transient blip into a hard failure of the whole
-  # bootstrap. Only give up after repeated real failures.
-  init_attempt=0
-  init_max_attempts=5
-  until kubectl exec -n "$NAMESPACE" vault-0 -- vault operator init \
+  kubectl exec -n "$NAMESPACE" vault-0 -- vault operator init \
     -key-shares=3 \
     -key-threshold=2 \
-    -format=json > "$CLUSTER_KEYS_FILE" 2>/tmp/vault_init.err; do
-    init_attempt=$((init_attempt + 1))
-    log "vault operator init attempt $init_attempt/$init_max_attempts failed:"
-    cat /tmp/vault_init.err || true
-    rm -f "$CLUSTER_KEYS_FILE"
-    if [ "$init_attempt" -ge "$init_max_attempts" ]; then
-      log "vault operator init failed after $init_max_attempts attempts. Giving up."
-      exit 1
-    fi
-    sleep 5
-  done
+    -format=json > "$CLUSTER_KEYS_FILE"
   log "Vault initialized. Keys saved to $CLUSTER_KEYS_FILE"
 fi
 
@@ -175,7 +122,8 @@ unseal_node() {
   # Wait until the node has actually joined raft (initialized becomes true)
   # before ever attempting to unseal it -- a fresh follower answers with
   # valid JSON almost immediately, but initialized only flips true once
-  # retry_join has completed.
+  # retry_join has completed. Attempting unseal before that returns
+  # "Vault is not initialized" (400), which is what was happening.
   local init_waited=0
   local initialized
   initialized=$(echo "$status_json" | jq -r 'if .initialized == null then "false" else (.initialized|tostring) end' 2>/dev/null)
@@ -201,13 +149,10 @@ unseal_node() {
     return 0
   fi
 
-  # ---------------------------------------------------------------
-  # FIXED: each unseal key submission is retried and its real error
-  # output is printed instead of being swallowed by `|| true`. The
-  # old code silently ignored kubectl exec failures here, which is
-  # why a slow/flaky raft catch-up on a node could show up as a
-  # confusing "still sealed, 0/2 progress" with no explanation.
-  # ---------------------------------------------------------------
+  # Each unseal key submission is retried with real error output instead
+  # of being swallowed by `|| true`. A single unlucky attempt right as
+  # raft catch-up finishes could otherwise still fail once and get
+  # silently skipped, leaving the node stuck at 0/2 or 1/2 progress.
   log "Unsealing $node"
   local key
   for key in "$UNSEAL_KEY_1" "$UNSEAL_KEY_2"; do
@@ -329,5 +274,5 @@ run_vault "write -f transit/keys/payment-key"
 log "Vault configuration complete"
 log "Root token and unseal keys stored at $CLUSTER_KEYS_FILE"
 
-touch "$SETUP_COMPLETE_FILE"
-log "Setup complete marker written to $SETUP_COMPLETE_FILE"
+touch /shared/setup-complete
+log "Setup complete marker written to /shared/setup-complete"
