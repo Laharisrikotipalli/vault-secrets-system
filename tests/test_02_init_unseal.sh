@@ -19,7 +19,7 @@ else
 fi
 
 HTTP_CODE=$(kubectl exec -n "$NAMESPACE" vault-0 -- sh -c \
-  "wget -qS -O /dev/null http://127.0.0.1:8200/v1/sys/health 2>&1 | awk '/HTTP\//{print \$2}' | tail -1")
+  "wget -qS -O /dev/null 'http://127.0.0.1:8200/v1/sys/health?standbyok=true' 2>&1 | awk '/HTTP\//{print \$2}' | tail -1")
 
 if [ "$HTTP_CODE" = "200" ]; then
   pass "/v1/sys/health returned 200 OK"
