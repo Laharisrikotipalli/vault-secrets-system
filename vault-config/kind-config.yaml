@@ -6,3 +6,5 @@ nodes:
       - containerPort: 30200
         hostPort: 8200
         protocol: TCP
+  - role: worker
+  - role: worker
