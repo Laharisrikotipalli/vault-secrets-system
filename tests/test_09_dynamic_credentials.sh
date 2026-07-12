@@ -19,10 +19,19 @@ else
   fail "lease_duration is '$LEASE_DURATION', expected 3600"
 fi
 
-kubectl delete pod vault-db-conn-test -n "$APP_NAMESPACE" --ignore-not-found=true 2>/dev/null
+# Clean up any leftover test pod before running connection test
+kubectl delete pod vault-db-conn-test -n "$APP_NAMESPACE" --ignore-not-found=true 2>/dev/null || true
+# Wait for the pod to fully terminate before re-creating it
+WAITED=0
+until ! kubectl get pod vault-db-conn-test -n "$APP_NAMESPACE" >/dev/null 2>&1; do
+  if [ "$WAITED" -ge 30 ]; then break; fi
+  sleep 2
+  WAITED=$((WAITED + 2))
+done
 
 CONNECT_TEST=$(kubectl run vault-db-conn-test --rm -i --restart=Never \
-  --image=postgres:16-alpine -n "$APP_NAMESPACE" -- \
+  --image=postgres:16-alpine -n "$APP_NAMESPACE" \
+  --timeout=60s -- \
   sh -c "PGPASSWORD='$DB_PASSWORD' psql -h postgres.default.svc.cluster.local -U '$DB_USERNAME' -d appdb -c 'SELECT 1;'" 2>&1 || true)
 
 if echo "$CONNECT_TEST" | grep -q "1 row"; then

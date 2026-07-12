@@ -67,8 +67,8 @@ server:
 
         listener "tcp" {
           tls_disable     = 1
-          address         = "[::]:8200"
-          cluster_address = "[::]:8201"
+          address         = "0.0.0.0:8200"
+          cluster_address = "0.0.0.0:8201"
         }
 
         storage "raft" {
@@ -91,10 +91,6 @@ server:
   service:
     enabled: true
     type: ClusterIP
-
-  dataStorage:
-    enabled: true
-    size: 2Gi
 
 ui:
   enabled: true

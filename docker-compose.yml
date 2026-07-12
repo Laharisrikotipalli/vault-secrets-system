@@ -1,38 +1,49 @@
 services:
   vault-setup:
-    image: docker:27-dind
-    privileged: true
+    image: alpine:3.19
     container_name: vault-setup
-    env_file:
-      - .env
-    environment:
-      DOCKER_TLS_CERTDIR: ""
+    network_mode: host
     volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
       - .:/workspace
       - shared-data:/shared
-      - /var/lib/docker
     working_dir: /workspace
+    env_file:
+      - .env
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
         set -e
-        apk add --no-cache bash curl jq postgresql-client > /dev/null 2>&1
+        apk add --no-cache bash curl jq postgresql-client docker-cli > /dev/null 2>&1
 
-        curl -Lo /usr/local/bin/kubectl "https://dl.k8s.io/release/$$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+        dl() {
+          for i in 1 2 3 4 5; do
+            curl --fail --location --retry 5 --retry-delay 3 --retry-all-errors \
+                 --continue-at - --http1.1 --connect-timeout 15 \
+                 -o "$$2" "$$1" && return 0
+            echo "download failed (attempt $$i): $$1"
+            rm -f "$$2"; sleep 5
+          done
+          echo "FATAL: could not download $$1"; exit 1
+        }
+
+        KVER=$$(curl --fail --retry 5 --retry-delay 3 -s https://dl.k8s.io/release/stable.txt)
+        dl "https://dl.k8s.io/release/$$KVER/bin/linux/amd64/kubectl" /usr/local/bin/kubectl
         chmod +x /usr/local/bin/kubectl
 
-        curl -Lo /usr/local/bin/kind "https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64"
+        dl "https://kind.sigs.k8s.io/dl/v0.23.0/kind-linux-amd64" /usr/local/bin/kind
         chmod +x /usr/local/bin/kind
 
-        curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash > /dev/null 2>&1
+        dl "https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3" /tmp/get-helm-3
+        chmod +x /tmp/get-helm-3
+        bash /tmp/get-helm-3 > /dev/null 2>&1
 
-        dockerd-entrypoint.sh &
-        until docker info > /dev/null 2>&1; do sleep 1; done
-
-        mkdir -p /shared/vault-config
+        find /workspace -name "*.sh" -exec sed -i 's/\r$//' {} \;
+        find /workspace -name "*.hcl" -exec sed -i 's/\r$//' {} \;
+        find /workspace -name "*.json" -exec sed -i 's/\r$//' {} \;
 
         mkdir -p /tests
-        printf '#!/bin/sh\nexport KUBECONFIG=/shared/kubeconfig\nbash /workspace/tests/run-all-tests.sh\n' > /tests/run-all-tests.sh
+        printf '#!/bin/sh\nexport KUBECONFIG=/shared/kubeconfig\nexec bash /workspace/tests/run-all-tests.sh "$@"\n' > /tests/run-all-tests.sh
         chmod +x /tests/run-all-tests.sh
 
         bash scripts/bootstrap.sh
@@ -46,9 +57,9 @@ services:
       start_period: 60s
 
   vault-setup-tests:
-    image: docker:27-cli
+    image: alpine:3.19
     container_name: vault-setup-tests
-    network_mode: "service:vault-setup"
+    network_mode: host
     depends_on:
       vault-setup:
         condition: service_healthy
@@ -62,8 +73,19 @@ services:
     command:
       - |
         apk add --no-cache bash curl jq postgresql-client > /dev/null 2>&1
-        curl -Lo /usr/local/bin/kubectl "https://dl.k8s.io/release/$$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+        dl() {
+          for i in 1 2 3 4 5; do
+            curl --fail --location --retry 5 --retry-delay 3 --retry-all-errors \
+                 --continue-at - --http1.1 --connect-timeout 15 \
+                 -o "$$2" "$$1" && return 0
+            rm -f "$$2"; sleep 5
+          done
+          exit 1
+        }
+        KVER=$$(curl --fail --retry 5 --retry-delay 3 -s https://dl.k8s.io/release/stable.txt)
+        dl "https://dl.k8s.io/release/$$KVER/bin/linux/amd64/kubectl" /usr/local/bin/kubectl
         chmod +x /usr/local/bin/kubectl
+        find /workspace/tests -name "*.sh" -exec sed -i 's/\r$//' {} \;
         export KUBECONFIG=/shared/kubeconfig
         tail -f /dev/null
 
